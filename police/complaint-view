@@ -1,0 +1,470 @@
+<?php
+/**
+ * Police Complaint Review, Verification & Status Management
+ * Crime Management System
+ */
+$page_title = "Review Complaint";
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/functions.php';
+
+// Enforce Police or Admin Role
+require_login(['police', 'admin']);
+
+$current_user_id = get_current_user_id();
+$complaint_id = (int)($_GET['id'] ?? 0);
+
+if (!$complaint_id) {
+    header('Location: complaints.php');
+    exit;
+}
+
+$db = getDBConnection();
+$error = '';
+$success = '';
+
+// Fetch all available police officers for assignment dropdown
+$officers = [];
+try {
+    $officers = $db->query("SELECT id, name, badge_number, police_station FROM users WHERE role IN ('police', 'admin') AND status = 'active' ORDER BY name ASC")->fetchAll();
+} catch (Exception $e) {}
+
+// Handle Status & Assignment Updates
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $action = $_POST['action'] ?? '';
+
+    if ($action === 'update_status') {
+        $new_status = trim($_POST['status'] ?? '');
+        $assigned_officer_id = !empty($_POST['assigned_officer_id']) ? (int)$_POST['assigned_officer_id'] : null;
+        $police_remarks = trim($_POST['remarks'] ?? '');
+        $rejection_reason = trim($_POST['rejection_reason'] ?? '');
+
+        if (empty($new_status)) {
+            $error = 'Please select a valid case status.';
+        } elseif ($new_status === 'Rejected' && empty($rejection_reason)) {
+            $error = 'Please specify the official reason for rejecting this complaint.';
+        } else {
+            try {
+                $stmt = $db->prepare("
+                    UPDATE complaints 
+                    SET status = ?, assigned_officer_id = ?, remarks = ?, rejection_reason = ?, updated_at = CURRENT_TIMESTAMP 
+                    WHERE id = ?
+                ");
+                $stmt->execute([$new_status, $assigned_officer_id, $police_remarks, ($new_status === 'Rejected' ? $rejection_reason : null), $complaint_id]);
+
+                // Create detailed log entry
+                $log_title = "Status updated to: " . $new_status;
+                $log_desc = "Complaint status updated by Officer. ";
+                if (!empty($police_remarks)) {
+                    $log_desc .= "Remarks: " . $police_remarks . " ";
+                }
+                if ($new_status === 'Rejected') {
+                    $log_desc .= "Rejection Reason: " . $rejection_reason;
+                }
+
+                log_complaint_activity($complaint_id, $log_title, $log_desc, $new_status, $current_user_id);
+                set_flash('success', "Complaint record updated successfully to status: " . $new_status);
+                header("Location: complaint-view.php?id=" . $complaint_id);
+                exit;
+            } catch (Exception $e) {
+                $error = 'Update failed: ' . $e->getMessage();
+            }
+        }
+    } elseif ($action === 'add_log') {
+        $log_title = trim($_POST['log_title'] ?? '');
+        $log_desc = trim($_POST['log_desc'] ?? '');
+
+        if (empty($log_title) || empty($log_desc)) {
+            $error = 'Please provide both an update title and description for the investigation log.';
+        } else {
+            try {
+                // Fetch current status
+                $cur = $db->prepare("SELECT status FROM complaints WHERE id = ?");
+                $cur->execute([$complaint_id]);
+                $cStatus = $cur->fetchColumn() ?: 'Under Investigation';
+
+                log_complaint_activity($complaint_id, $log_title, $log_desc, $cStatus, $current_user_id);
+                set_flash('success', "Investigation milestone logged to timeline.");
+                header("Location: complaint-view.php?id=" . $complaint_id);
+                exit;
+            } catch (Exception $e) {
+                $error = 'Log failed: ' . $e->getMessage();
+            }
+        }
+    }
+}
+
+// Fetch Full Complaint Details
+$complaint = null;
+$fir = null;
+$investigation = null;
+$logs = [];
+
+try {
+    $stmt = $db->prepare("
+        SELECT c.*, u.name as citizen_name, u.email as citizen_email, u.phone as citizen_phone, u.address as citizen_address,
+               o.name as officer_name, o.badge_number as officer_badge
+        FROM complaints c
+        LEFT JOIN users u ON c.citizen_id = u.id
+        LEFT JOIN users o ON c.assigned_officer_id = o.id
+        WHERE c.id = ?
+        LIMIT 1
+    ");
+    $stmt->execute([$complaint_id]);
+    $complaint = $stmt->fetch();
+
+    if (!$complaint) {
+        set_flash('danger', 'Complaint record not found.');
+        header('Location: complaints.php');
+        exit;
+    }
+
+    // Police officers may only open complaints assigned to them by admin.
+    // Admins retain full access to every complaint.
+    if (get_current_user_role() !== 'admin' && (int)($complaint['assigned_officer_id'] ?? 0) !== (int)$current_user_id) {
+        set_flash('danger', 'You are not authorized to view this complaint. It has not been assigned to you.');
+        header('Location: complaints.php');
+        exit;
+    }
+
+    // Fetch FIR if any
+    $firStmt = $db->prepare("
+        SELECT f.*, o.name as filing_officer_name 
+        FROM fir f
+        LEFT JOIN users o ON f.officer_id = o.id
+        WHERE f.complaint_id = ?
+        LIMIT 1
+    ");
+    $firStmt->execute([$complaint_id]);
+    $fir = $firStmt->fetch();
+
+    // Fetch Investigation if any
+    $invStmt = $db->prepare("
+        SELECT i.*, o.name as io_name 
+        FROM investigations i
+        LEFT JOIN users o ON i.officer_id = o.id
+        WHERE i.complaint_id = ?
+        ORDER BY i.id DESC LIMIT 1
+    ");
+    $invStmt->execute([$complaint_id]);
+    $investigation = $invStmt->fetch();
+
+    // Fetch Logs
+    $logStmt = $db->prepare("
+        SELECT l.*, u.name as actor_name, u.role as actor_role
+        FROM complaint_logs l
+        LEFT JOIN users u ON l.performed_by = u.id
+        WHERE l.complaint_id = ?
+        ORDER BY l.created_at ASC
+    ");
+    $logStmt->execute([$complaint_id]);
+    $logs = $logStmt->fetchAll();
+
+} catch (Exception $e) {
+    die("Database Error: " . $e->getMessage());
+}
+
+$hide_nav = true;
+require_once __DIR__ . '/../includes/header.php';
+?>
+
+<div class="app-container">
+    
+    <!-- Sidebar Navigation -->
+    <?php require_once __DIR__ . '/../includes/sidebar.php'; ?>
+
+    <!-- Main Content Area -->
+    <div class="main-content">
+        
+        <!-- Top App Bar -->
+        <header class="topbar">
+            <div class="topbar-left">
+                <button id="menuToggle" class="menu-toggle-btn">
+                    <i class="fas fa-bars"></i>
+                </button>
+                <h1 class="page-title">Complaint Review: <?= htmlspecialchars($complaint['complaint_number']) ?></h1>
+            </div>
+            
+            <div class="topbar-right">
+                <?php if (!$fir && $complaint['status'] !== 'Rejected'): ?>
+                    <a href="fir-create.php?complaint_id=<?= $complaint['id'] ?>" class="btn btn-accent btn-sm">
+                        <i class="fas fa-file-contract"></i> Register FIR
+                    </a>
+                <?php endif; ?>
+                <a href="complaints.php" class="btn btn-outline btn-sm">
+                    <i class="fas fa-arrow-left"></i> Back
+                </a>
+            </div>
+        </header>
+
+        <div class="content-wrapper" style="max-width: 1100px;">
+
+            <?php if ($flash = get_flash()): ?>
+                <div class="alert alert-<?= $flash['type'] ?>">
+                    <div class="alert-content">
+                        <i class="fas fa-circle-check"></i>
+                        <span><?= htmlspecialchars($flash['message']) ?></span>
+                    </div>
+                    <button class="alert-close">&times;</button>
+                </div>
+            <?php endif; ?>
+
+            <?php if (!empty($error)): ?>
+                <div class="alert alert-danger">
+                    <div class="alert-content">
+                        <i class="fas fa-triangle-exclamation"></i>
+                        <span><?= htmlspecialchars($error) ?></span>
+                    </div>
+                    <button class="alert-close">&times;</button>
+                </div>
+            <?php endif; ?>
+
+            <!-- Split Layout: Details & Action Station -->
+            <div style="display: grid; grid-template-columns: 1.4fr 1fr; gap: 1.5rem; align-items: start;">
+                
+                <!-- Left Column: Complainant & Incident Narrative -->
+                <div>
+                    
+                    <!-- Main Complaint Card -->
+                    <div class="card">
+                        <div class="card-header" style="flex-wrap: wrap; gap: 0.5rem;">
+                            <div>
+                                <span class="mono-font" style="font-weight: 800; font-size: 1.25rem; color: var(--primary-dark);">
+                                    <?= htmlspecialchars($complaint['complaint_number']) ?>
+                                </span>
+                                <span style="margin-left: 0.5rem;">
+                                    <?= get_status_badge($complaint['status']) ?>
+                                </span>
+                            </div>
+                            <span style="font-size: 0.8rem; color: var(--text-muted);">
+                                <?= format_datetime($complaint['created_at']) ?>
+                            </span>
+                        </div>
+
+                        <div class="card-body">
+                            
+                            <!-- Complainant Identity Box -->
+                            <div style="background: #f8fafc; border: 1px solid var(--border-color); border-radius: var(--radius-md); padding: 1.25rem; margin-bottom: 1.5rem;">
+                                <h4 style="font-size: 0.95rem; color: var(--primary); margin-bottom: 0.65rem;">
+                                    <i class="fas fa-id-card"></i> Complainant Information
+                                </h4>
+                                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 0.75rem; font-size: 0.88rem;">
+                                    <div><strong>Name:</strong> <?= htmlspecialchars($complaint['citizen_name'] ?? 'N/A') ?></div>
+                                    <div><strong>Phone:</strong> <?= htmlspecialchars($complaint['citizen_phone'] ?? 'N/A') ?></div>
+                                    <div><strong>Email:</strong> <?= htmlspecialchars($complaint['citizen_email'] ?? 'N/A') ?></div>
+                                    <div style="grid-column: 1 / -1;"><strong>Address:</strong> <?= htmlspecialchars($complaint['citizen_address'] ?? 'N/A') ?></div>
+                                </div>
+                            </div>
+
+                            <!-- Incident Details -->
+                            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; font-size: 0.88rem;">
+                                <div>
+                                    <span style="font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); font-weight: 700;">Crime Nature</span>
+                                    <p style="font-weight: 700; margin: 0.1rem 0 0; color: var(--primary-dark);"><?= htmlspecialchars($complaint['crime_type']) ?></p>
+                                </div>
+                                <div>
+                                    <span style="font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); font-weight: 700;">Incident Date / Time</span>
+                                    <p style="font-weight: 600; margin: 0.1rem 0 0;"><?= format_date($complaint['incident_date']) ?> <?= htmlspecialchars($complaint['incident_time'] ?? '') ?></p>
+                                </div>
+                                <div>
+                                    <span style="font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); font-weight: 700;">Police Station</span>
+                                    <p style="font-weight: 600; margin: 0.1rem 0 0;"><?= htmlspecialchars($complaint['police_station'] ?: 'Central Station') ?></p>
+                                </div>
+                                <div>
+                                    <span style="font-size: 0.75rem; text-transform: uppercase; color: var(--text-muted); font-weight: 700;">Incident Location</span>
+                                    <p style="font-weight: 600; margin: 0.1rem 0 0;"><?= htmlspecialchars($complaint['location']) ?>, <?= htmlspecialchars($complaint['city']) ?></p>
+                                </div>
+                            </div>
+
+                            <!-- Narrative -->
+                            <div style="margin-bottom: 1.5rem;">
+                                <h4 style="font-size: 0.95rem; color: var(--primary-dark); margin-bottom: 0.4rem;">
+                                    <i class="fas fa-file-lines text-primary"></i> Incident Narrative
+                                </h4>
+                                <div style="background: white; border: 1px solid var(--border-color); padding: 1rem; border-radius: var(--radius-md); font-size: 0.9rem; line-height: 1.6; color: var(--text-main);">
+                                    <?= nl2br(htmlspecialchars($complaint['description'])) ?>
+                                </div>
+                            </div>
+
+                            <!-- Attached Evidence File -->
+                            <?php if (!empty($complaint['evidence_file'])): ?>
+                                <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: var(--radius-md); padding: 1rem; margin-bottom: 1.5rem; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.75rem;">
+                                    <div>
+                                        <h5 style="color: var(--primary); margin: 0; font-size: 0.9rem;"><i class="fas fa-paperclip"></i> Attached Evidence Document</h5>
+                                        <span class="mono-font" style="font-size: 0.8rem; color: #475569;"><?= htmlspecialchars($complaint['evidence_file']) ?></span>
+                                    </div>
+                                    <a href="../uploads/evidence/<?= urlencode($complaint['evidence_file']) ?>" target="_blank" class="btn btn-primary btn-sm">
+                                        <i class="fas fa-download"></i> Inspect Evidence
+                                    </a>
+                                </div>
+                            <?php endif; ?>
+
+                            <!-- Registered FIR Link if available -->
+                            <?php if ($fir): ?>
+                                <div style="background: var(--purple-light); border: 1px solid #e9d5ff; border-radius: var(--radius-md); padding: 1.25rem; margin-bottom: 1.5rem;">
+                                    <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.5rem;">
+                                        <h4 style="color: #6b21a8; font-size: 0.95rem; margin: 0;">
+                                            <i class="fas fa-file-contract"></i> Registered FIR: <strong><?= htmlspecialchars($fir['fir_number']) ?></strong>
+                                        </h4>
+                                        <span class="badge badge-fir"><?= htmlspecialchars($fir['status']) ?></span>
+                                    </div>
+                                    <p style="font-size: 0.85rem; margin: 0 0 0.5rem; color: #581c87;">
+                                        <strong>Acts/Sections:</strong> <?= htmlspecialchars($fir['acts_sections']) ?> | <strong>Filed by:</strong> <?= htmlspecialchars($fir['filing_officer_name']) ?> on <?= format_date($fir['fir_date']) ?>
+                                    </p>
+                                    <a href="fir.php?search=<?= urlencode($fir['fir_number']) ?>" class="btn btn-outline btn-sm" style="font-size: 0.75rem; background: white;">
+                                        <i class="fas fa-file-lines"></i> Open FIR Record
+                                    </a>
+                                </div>
+                            <?php endif; ?>
+
+                        </div>
+                    </div>
+
+                    <!-- Audit Logs Timeline -->
+                    <div class="card">
+                        <div class="card-header">
+                            <h3 class="card-title"><i class="fas fa-timeline text-primary"></i> Case Activity Timeline</h3>
+                        </div>
+                        <div class="card-body">
+                            <div class="timeline">
+                                <?php foreach ($logs as $log): ?>
+                                    <div class="timeline-item completed">
+                                        <div class="timeline-marker"><i class="fas fa-check"></i></div>
+                                        <div class="timeline-content">
+                                            <div class="timeline-header">
+                                                <h4 class="timeline-title"><?= htmlspecialchars($log['action_title']) ?></h4>
+                                                <span class="timeline-date"><?= format_datetime($log['created_at']) ?></span>
+                                            </div>
+                                            <p class="timeline-desc"><?= nl2br(htmlspecialchars($log['action_description'])) ?></p>
+                                            <span style="font-size: 0.75rem; color: var(--text-muted);">
+                                                By: <strong><?= htmlspecialchars($log['actor_name'] ?: 'Duty Desk') ?></strong> (<?= ucfirst($log['actor_role'] ?? 'Staff') ?>)
+                                            </span>
+                                        </div>
+                                    </div>
+                                <?php endforeach; ?>
+                            </div>
+                        </div>
+                    </div>
+
+                </div>
+
+                <!-- Right Column: Verification, Status & Officer Assignment Console -->
+                <div>
+                    
+                    <!-- Action Form Card -->
+                    <div class="card" style="border-top: 4px solid var(--accent-gold);">
+                        <div class="card-header">
+                            <h3 class="card-title">
+                                <i class="fas fa-user-shield text-warning" style="color: var(--accent-gold);"></i> Verification & Action Console
+                            </h3>
+                        </div>
+                        <div class="card-body">
+                            
+                            <form action="complaint-view.php?id=<?= $complaint_id ?>" method="POST">
+                                <input type="hidden" name="action" value="update_status">
+
+                                <div class="form-group">
+                                    <label class="form-label" for="status">Case Status <span class="required">*</span></label>
+                                    <select name="status" id="statusSelect" class="form-control" required onchange="toggleRejectionField(this.value)">
+                                        <option value="Pending" <?= ($complaint['status'] === 'Pending') ? 'selected' : '' ?>>Pending Review</option>
+                                        <option value="Under Investigation" <?= ($complaint['status'] === 'Under Investigation') ? 'selected' : '' ?>>Under Investigation</option>
+                                        <option value="FIR Registered" <?= ($complaint['status'] === 'FIR Registered') ? 'selected' : '' ?>>FIR Registered</option>
+                                        <option value="Resolved" <?= ($complaint['status'] === 'Resolved') ? 'selected' : '' ?>>Resolved / Closed</option>
+                                        <option value="Rejected" <?= ($complaint['status'] === 'Rejected') ? 'selected' : '' ?>>Rejected</option>
+                                    </select>
+                                </div>
+
+                                <div class="form-group">
+                                    <label class="form-label" for="assigned_officer_id">Assign Investigating Officer (IO)</label>
+                                    <select name="assigned_officer_id" id="assigned_officer_id" class="form-control">
+                                        <option value="">-- Select Officer --</option>
+                                        <?php foreach ($officers as $off): ?>
+                                            <option value="<?= $off['id'] ?>" <?= ($complaint['assigned_officer_id'] == $off['id']) ? 'selected' : '' ?>>
+                                                <?= htmlspecialchars($off['name']) ?> (<?= htmlspecialchars($off['badge_number']) ?> - <?= htmlspecialchars($off['police_station']) ?>)
+                                            </option>
+                                        <?php endforeach; ?>
+                                    </select>
+                                </div>
+
+                                <div class="form-group" id="rejectionGroup" style="<?= ($complaint['status'] === 'Rejected') ? '' : 'display: none;' ?>">
+                                    <label class="form-label" for="rejection_reason"><i class="fas fa-triangle-exclamation text-danger"></i> Rejection Reason <span class="required">*</span></label>
+                                    <textarea name="rejection_reason" id="rejection_reason" class="form-control" rows="3" placeholder="State official grounds for rejection (e.g. Civil dispute, Lack of territorial jurisdiction)..."><?= htmlspecialchars($complaint['rejection_reason'] ?? '') ?></textarea>
+                                </div>
+
+                                <div class="form-group">
+                                    <label class="form-label" for="remarks">Official Internal / Case Remarks</label>
+                                    <textarea name="remarks" id="remarks" class="form-control" rows="3" placeholder="Enter investigation notes, CCTV verified, summons issued, etc..."><?= htmlspecialchars($complaint['remarks'] ?? '') ?></textarea>
+                                </div>
+
+                                <button type="submit" class="btn btn-primary btn-block btn-lg" onclick="return confirm('Confirm update to complaint status and assignment?');">
+                                    <i class="fas fa-check-double"></i> Save Status & Assignment
+                                </button>
+                            </form>
+
+                            <?php if (!$fir && $complaint['status'] !== 'Rejected'): ?>
+                                <hr style="margin: 1.5rem 0; border: 0; border-top: 1px solid var(--border-color);">
+                                <div style="text-align: center;">
+                                    <p style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 0.75rem;">
+                                        Prima facie cognizable offence detected?
+                                    </p>
+                                    <a href="fir-create.php?complaint_id=<?= $complaint['id'] ?>" class="btn btn-accent btn-block">
+                                        <i class="fas fa-file-signature"></i> Register Formal FIR Now
+                                    </a>
+                                </div>
+                            <?php endif; ?>
+
+                        </div>
+                    </div>
+
+                    <!-- Quick Add Investigation Milestone -->
+                    <div class="card">
+                        <div class="card-header">
+                            <h3 class="card-title">
+                                <i class="fas fa-plus-circle text-primary"></i> Add Case Milestone
+                            </h3>
+                        </div>
+                        <div class="card-body">
+                            <form action="complaint-view.php?id=<?= $complaint_id ?>" method="POST">
+                                <input type="hidden" name="action" value="add_log">
+
+                                <div class="form-group">
+                                    <label class="form-label" for="log_title">Milestone Title <span class="required">*</span></label>
+                                    <input type="text" name="log_title" id="log_title" class="form-control" placeholder="e.g. CCTV Stills Obtained / Suspect Interrogated" required>
+                                </div>
+
+                                <div class="form-group">
+                                    <label class="form-label" for="log_desc">Milestone Details <span class="required">*</span></label>
+                                    <textarea name="log_desc" id="log_desc" class="form-control" rows="3" placeholder="Provide factual summary of step taken..." required></textarea>
+                                </div>
+
+                                <button type="submit" class="btn btn-outline btn-block">
+                                    <i class="fas fa-list-check"></i> Post to Case Timeline
+                                </button>
+                            </form>
+                        </div>
+                    </div>
+
+                </div>
+
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+<script>
+function toggleRejectionField(status) {
+    const el = document.getElementById('rejectionGroup');
+    if (status === 'Rejected') {
+        el.style.display = 'block';
+        document.getElementById('rejection_reason').setAttribute('required', 'required');
+    } else {
+        el.style.display = 'none';
+        document.getElementById('rejection_reason').removeAttribute('required');
+    }
+}
+</script>
+
+<?php require_once __DIR__ . '/../includes/footer.php'; ?>
