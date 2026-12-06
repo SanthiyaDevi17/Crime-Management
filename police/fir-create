@@ -1,0 +1,281 @@
+<?php
+/**
+ * Register New FIR Form
+ * Crime Management System
+ */
+$page_title = "Register New FIR";
+require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/functions.php';
+
+// Enforce Police or Admin Role
+require_login(['police', 'admin']);
+
+$current_user_id = get_current_user_id();
+$user_record = get_current_user_record();
+$db = getDBConnection();
+$error = '';
+
+$prefill_complaint_id = (int)($_GET['complaint_id'] ?? 0);
+$complaint_data = null;
+
+if ($prefill_complaint_id) {
+    $stmt = $db->prepare("SELECT * FROM complaints WHERE id = ?");
+    $stmt->execute([$prefill_complaint_id]);
+    $complaint_data = $stmt->fetch();
+}
+
+// Fetch all complaints that don't have an FIR yet
+$eligible_complaints = [];
+try {
+    $cStmt = $db->query("
+        SELECT c.id, c.complaint_number, c.crime_type, c.police_station, c.location, u.name as citizen_name
+        FROM complaints c
+        LEFT JOIN users u ON c.citizen_id = u.id
+        WHERE c.status != 'Rejected' AND c.id NOT IN (SELECT complaint_id FROM fir)
+        ORDER BY c.created_at DESC
+    ");
+    $eligible_complaints = $cStmt->fetchAll();
+} catch (Exception $e) {}
+
+$generated_fir_num = generate_fir_number();
+$police_stations = get_police_stations();
+$crime_types = get_crime_types();
+
+// Pre-fill defaults
+$fir_number = $generated_fir_num;
+$complaint_id = $complaint_data['id'] ?? ($eligible_complaints[0]['id'] ?? '');
+$police_station = $complaint_data['police_station'] ?? ($user_record['police_station'] ?: $police_stations[0]);
+$crime_type = $complaint_data['crime_type'] ?? ($crime_types[0] ?? 'Theft / Burglary');
+$fir_date = date('Y-m-d');
+$acts_sections = 'IPC Section 378/379 (Theft)';
+$incident_details = $complaint_data['description'] ?? '';
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $fir_number = trim($_POST['fir_number'] ?? '');
+    $complaint_id = (int)($_POST['complaint_id'] ?? 0);
+    $police_station = trim($_POST['police_station'] ?? '');
+    $crime_type = trim($_POST['crime_type'] ?? '');
+    $fir_date = trim($_POST['fir_date'] ?? date('Y-m-d'));
+    $acts_sections = trim($_POST['acts_sections'] ?? '');
+    $incident_details = trim($_POST['incident_details'] ?? '');
+    $fir_status = trim($_POST['status'] ?? 'Active');
+
+    if (empty($fir_number) || empty($complaint_id) || empty($police_station) || empty($crime_type) || empty($acts_sections) || empty($incident_details)) {
+        $error = 'Please fill in all mandatory fields to register the FIR.';
+    } else {
+        try {
+            // Check if FIR already exists for this complaint
+            $check = $db->prepare("SELECT id FROM fir WHERE complaint_id = ?");
+            $check->execute([$complaint_id]);
+            if ($check->fetch()) {
+                $error = 'An FIR has already been registered for this complaint ID.';
+            } else {
+                // Insert FIR
+                $stmt = $db->prepare("
+                    INSERT INTO fir (fir_number, complaint_id, police_station, crime_type, fir_date, officer_id, acts_sections, incident_details, status, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ");
+                $stmt->execute([
+                    $fir_number,
+                    $complaint_id,
+                    $police_station,
+                    $crime_type,
+                    $fir_date,
+                    $current_user_id,
+                    $acts_sections,
+                    $incident_details,
+                    $fir_status
+                ]);
+
+                $fir_id = $db->lastInsertId();
+
+                // Update complaint status to 'FIR Registered'
+                $upStmt = $db->prepare("UPDATE complaints SET status = 'FIR Registered', assigned_officer_id = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?");
+                $upStmt->execute([$current_user_id, $complaint_id]);
+
+                // Create initial Investigation record
+                $invStmt = $db->prepare("
+                    INSERT INTO investigations (complaint_id, fir_id, officer_id, start_date, investigation_status, current_progress, created_at)
+                    VALUES (?, ?, ?, ?, 'In Progress', 'Official FIR registered. Initial case diary started.', CURRENT_TIMESTAMP)
+                ");
+                $invStmt->execute([$complaint_id, $fir_id, $current_user_id, $fir_date]);
+
+                // Log into timeline
+                log_complaint_activity(
+                    $complaint_id,
+                    "FIR Registered: " . $fir_number,
+                    "Formal FIR registered under " . $acts_sections . " at " . $police_station . ". Case handed over to Investigating Officer.",
+                    "FIR Registered",
+                    $current_user_id
+                );
+
+                set_flash('success', "FIR " . $fir_number . " has been officially registered and recorded in case diary.");
+                header('Location: fir.php');
+                exit;
+            }
+        } catch (Exception $e) {
+            $error = 'FIR Registration failed: ' . $e->getMessage();
+        }
+    }
+}
+
+$hide_nav = true;
+require_once __DIR__ . '/../includes/header.php';
+?>
+
+<div class="app-container">
+    
+    <!-- Sidebar Navigation -->
+    <?php require_once __DIR__ . '/../includes/sidebar.php'; ?>
+
+    <!-- Main Content Area -->
+    <div class="main-content">
+        
+        <!-- Top App Bar -->
+        <header class="topbar">
+            <div class="topbar-left">
+                <button id="menuToggle" class="menu-toggle-btn">
+                    <i class="fas fa-bars"></i>
+                </button>
+                <h1 class="page-title">Register First Information Report (FIR)</h1>
+            </div>
+            
+            <div class="topbar-right">
+                <a href="fir.php" class="btn btn-outline btn-sm">
+                    <i class="fas fa-arrow-left"></i> Back to FIR Registry
+                </a>
+            </div>
+        </header>
+
+        <div class="content-wrapper" style="max-width: 900px;">
+
+            <?php if (!empty($error)): ?>
+                <div class="alert alert-danger">
+                    <div class="alert-content">
+                        <i class="fas fa-triangle-exclamation"></i>
+                        <span><?= htmlspecialchars($error) ?></span>
+                    </div>
+                    <button class="alert-close">&times;</button>
+                </div>
+            <?php endif; ?>
+
+            <div class="card" style="box-shadow: var(--shadow-md); border-top: 4px solid var(--purple);">
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">
+                            <i class="fas fa-file-contract text-purple" style="color: var(--purple);"></i> Formal FIR Registration Record
+                        </h2>
+                        <p style="color: var(--text-muted); font-size: 0.85rem; margin: 0.2rem 0 0;">
+                            Under Section 154 Code of Criminal Procedure (CrPC) / Bharatiya Nagarik Suraksha Sanhita (BNSS)
+                        </p>
+                    </div>
+                </div>
+
+                <div class="card-body">
+                    
+                    <form action="fir-create.php" method="POST">
+                        
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label class="form-label" for="fir_number">FIR Number (Auto-Generated) <span class="required">*</span></label>
+                                <input type="text" name="fir_number" id="fir_number" class="form-control mono-font" value="<?= htmlspecialchars($fir_number) ?>" required style="font-weight: 700; color: #6b21a8; background: #faf5ff;">
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label" for="fir_date">Date of FIR Registration <span class="required">*</span></label>
+                                <input type="date" name="fir_date" id="fir_date" class="form-control" value="<?= htmlspecialchars($fir_date) ?>" required>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label class="form-label" for="complaint_id">Linked Citizen Complaint <span class="required">*</span></label>
+                                <select name="complaint_id" id="complaint_id" class="form-control" required>
+                                    <?php if (empty($eligible_complaints) && !$complaint_data): ?>
+                                        <option value="">No eligible pending complaints available</option>
+                                    <?php else: ?>
+                                        <?php if ($complaint_data): ?>
+                                            <option value="<?= $complaint_data['id'] ?>" selected>
+                                                <?= htmlspecialchars($complaint_data['complaint_number']) ?> - <?= htmlspecialchars($complaint_data['crime_type']) ?> (<?= htmlspecialchars($complaint_data['location']) ?>)
+                                            </option>
+                                        <?php endif; ?>
+                                        <?php foreach ($eligible_complaints as $ec): ?>
+                                            <?php if ($complaint_data && $ec['id'] == $complaint_data['id']) continue; ?>
+                                            <option value="<?= $ec['id'] ?>" <?= ($complaint_id == $ec['id']) ? 'selected' : '' ?>>
+                                                <?= htmlspecialchars($ec['complaint_number']) ?> - <?= htmlspecialchars($ec['crime_type']) ?> (<?= htmlspecialchars($ec['citizen_name'] ?? 'Citizen') ?>)
+                                            </option>
+                                        <?php endforeach; ?>
+                                    <?php endif; ?>
+                                </select>
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label" for="police_station">Registering Police Station <span class="required">*</span></label>
+                                <select name="police_station" id="police_station" class="form-control" required>
+                                    <?php foreach ($police_stations as $stn): ?>
+                                        <option value="<?= htmlspecialchars($stn) ?>" <?= ($police_station === $stn) ? 'selected' : '' ?>>
+                                            <?= htmlspecialchars($stn) ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label class="form-label" for="crime_type">Crime Nature / Category <span class="required">*</span></label>
+                                <select name="crime_type" id="crime_type" class="form-control" required>
+                                    <?php foreach ($crime_types as $ct): ?>
+                                        <option value="<?= htmlspecialchars($ct) ?>" <?= ($crime_type === $ct) ? 'selected' : '' ?>>
+                                            <?= htmlspecialchars($ct) ?>
+                                        </option>
+                                    <?php endforeach; ?>
+                                </select>
+                            </div>
+
+                            <div class="form-group">
+                                <label class="form-label" for="officer_name_display">Registering Police Officer</label>
+                                <input type="text" id="officer_name_display" class="form-control" value="<?= htmlspecialchars($user_record['name']) ?> (Badge: <?= htmlspecialchars($user_record['badge_number'] ?: 'POL-DESK') ?>)" disabled style="background: #f1f5f9;">
+                            </div>
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="acts_sections">Relevant Acts & Sections of Law <span class="required">*</span></label>
+                            <input type="text" name="acts_sections" id="acts_sections" class="form-control" placeholder="e.g. IPC Section 379 / Section 420 / IT Act Section 66D / Arms Act Section 25" value="<?= htmlspecialchars($acts_sections) ?>" required>
+                            <span class="form-hint">Mention specific sections of the Indian Penal Code (IPC), Bharatiya Nyaya Sanhita (BNS), IT Act, or Special Local Laws.</span>
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="incident_details">FIR Facts & Incident Statement <span class="required">*</span></label>
+                            <textarea name="incident_details" id="incident_details" class="form-control" rows="6" placeholder="Provide detailed legal statement of the cognizable offense as reported by complainant..." required><?= htmlspecialchars($incident_details) ?></textarea>
+                        </div>
+
+                        <div class="form-group">
+                            <label class="form-label" for="status">Initial FIR Status</label>
+                            <select name="status" id="status" class="form-control" style="width: 250px;">
+                                <option value="Active">Active / In Investigation</option>
+                                <option value="Chargesheet Filed">Chargesheet Filed</option>
+                                <option value="Closed">Closed</option>
+                            </select>
+                        </div>
+
+                        <div style="display: flex; gap: 1rem; justify-content: flex-end; margin-top: 1.5rem;">
+                            <a href="fir.php" class="btn btn-outline">Cancel</a>
+                            <button type="submit" class="btn btn-accent btn-lg" onclick="return confirm('Confirm formal registration of this FIR?');">
+                                <i class="fas fa-file-signature"></i> Officially Register FIR
+                            </button>
+                        </div>
+
+                    </form>
+
+                </div>
+            </div>
+
+        </div>
+
+    </div>
+
+</div>
+
+<?php require_once __DIR__ . '/../includes/footer.php'; ?>
